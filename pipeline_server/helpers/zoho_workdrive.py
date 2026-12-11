@@ -12,10 +12,11 @@ it is refreshed automatically in-place.
 
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import BinaryIO, Iterator, Optional
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -294,19 +295,78 @@ class ZohoWorkDrive:
                 return b"".join(resp.iter_content(chunk_size=1 << 20))
         raise FileNotFoundError(f"Cannot download file {file_id}")
 
-    def download_file_stream(self, file_id: str) -> requests.Response:
+    def download_file_stream(self, file_id: str, *, headers=None) -> requests.Response:
         """Return a streaming response for a file (caller must close)."""
         for url in [
             f"{WD_BASE}/download/{file_id}",
             f"{WD_BASE}/files/{file_id}/content",
         ]:
-            resp = self._get(url, timeout=(10, 300), stream=True)
+            resp = self._get(url, headers=headers, timeout=(10, 300), stream=True)
             if resp.status_code == 200:
                 ct = resp.headers.get("Content-Type", "")
                 if "json" in ct or "html" in ct:
+                    resp.close()
                     continue
                 return resp
+            resp.close()
         raise FileNotFoundError(f"Cannot stream file {file_id}")
+
+    def download_file_to(self, file_id: str, target: BinaryIO) -> None:
+        """Write a complete file to an empty target, resuming interrupted transfers."""
+        offset = 0
+        total = None
+        etag = None
+        url = None
+        headers = {"Accept-Encoding": "identity"}
+        max_attempts = 10
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                if offset:
+                    if not etag or etag.startswith("W/"):
+                        raise ValueError("WorkDrive did not provide a strong ETag for resuming")
+                    print(f"[ZOHO] Resuming download at byte {offset} (attempt {attempt}/{max_attempts})")
+                    response = self._get(
+                        url,
+                        headers={**headers, "Range": f"bytes={offset}-", "If-Range": etag},
+                        timeout=(10, 300),
+                        stream=True,
+                    )
+                else:
+                    response = self.download_file_stream(file_id, headers=headers)
+
+                with response:
+                    response.raise_for_status()
+                    if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                        raise ValueError("WorkDrive returned an encoded file; byte offsets cannot be verified")
+                    if offset:
+                        content_range = re.fullmatch(
+                            r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", "")
+                        )
+                        if response.status_code != 206 or not content_range:
+                            raise ValueError("WorkDrive did not honor the resume request")
+                        start, end, size = map(int, content_range.groups())
+                        if start != offset or size != total or end != total - 1 or response.headers.get("ETag") != etag:
+                            raise ValueError("WorkDrive returned an unexpected range or file version")
+                    else:
+                        total = int(response.headers["Content-Length"])
+                        etag = response.headers.get("ETag")
+                        url = response.url
+
+                    for chunk in response.iter_content(chunk_size=4 << 20):
+                        if offset + len(chunk) > total:
+                            raise ValueError("WorkDrive sent more bytes than expected")
+                        offset += target.write(chunk)
+                    if offset == total:
+                        return
+            except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as exc:
+                if attempt == max_attempts:
+                    raise IOError(f"WorkDrive download interrupted at {offset} of {total} bytes") from exc
+
+            if attempt < max_attempts:
+                time.sleep(min(attempt, 5))
+
+        raise IOError(f"WorkDrive download incomplete: {offset} of {total} bytes")
 
     # ── Delete / rename / move ────────────────────────────────────────────────
 

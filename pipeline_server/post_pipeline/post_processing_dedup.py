@@ -1,5 +1,6 @@
 import os
 import requests
+from faq_llm_client import chat_completion
 import pandas as pd
 import re
 import json
@@ -31,9 +32,6 @@ crops_folder = Path('../outputs/repair/final')
 
 
 def llm_completion(prompt, max_tokens=200, temperature=0.0, top_p=0.95, stop=None):
-    headers = {"Content-Type": "application/json"}
-    if _API_KEY:
-        headers["Authorization"] = f"Bearer {_API_KEY}"
     data = {
         "model": _API_MODEL,
         "messages": [{"role": "user", "content": prompt}],
@@ -45,12 +43,7 @@ def llm_completion(prompt, max_tokens=200, temperature=0.0, top_p=0.95, stop=Non
     if stop is not None:
         data["stop"] = stop
 
-    response = requests.post(_API_URL, headers=headers, json=data)
-    if response.status_code == 200:
-        msg = response.json()['choices'][0]['message']
-        return msg.get('content') or msg.get('reasoning') or msg.get('reasoning_content') or ""
-    else:
-        raise RuntimeError(f"Failed to fetch completion: {response.status_code} - {response.text}")
+    return chat_completion(requests, _API_URL, data, _API_KEY)
 
 
 def _process_category(category, cat_df, text_col, batch_size, cancel_event=None):
