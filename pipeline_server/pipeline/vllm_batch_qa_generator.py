@@ -324,6 +324,7 @@ def parse_text_response(text: str):
 # ══════════════════════════════════════════════════════════════════════════════
 
 import os as _os
+from faq_llm_client import chat_completion
 from pathlib import Path as _Path
 try:
     from dotenv import load_dotenv as _load_dotenv
@@ -345,12 +346,7 @@ def _call_api(session, messages: list, max_tokens: int = 4000) -> str:
         "temperature": 0.0,
         **( {} if _THINKING_ENABLED else {"thinking": {"type": "disabled"}} ),
     }
-    if _API_KEY:
-        session.headers.update({"Authorization": f"Bearer {_API_KEY}"})
-    resp = session.post(_API_URL, json=payload, timeout=120)
-    resp.raise_for_status()
-    msg = resp.json()["choices"][0]["message"]
-    return (msg.get("content") or msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
+    return chat_completion(session, _API_URL, payload, _API_KEY).strip()
 
 
 _WORKERS = int(_os.environ.get("LLM_STAGE5_WORKERS", "16"))  # concurrent API calls; vLLM queues extras automatically

@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+ENV PYTHONPATH=/app
 
 # Install exact pinned deps from lock file (reproducible builds)
 COPY requirements.lock .
@@ -23,6 +24,7 @@ COPY run_full.py          .
 COPY run_pre_pipeline.py  .
 COPY run_post_pipeline.py .
 COPY _job_ctl.py          .
+COPY faq_llm_client.py    .
 COPY config/              config/
 COPY helpers/             helpers/
 COPY pipeline_server.py   .

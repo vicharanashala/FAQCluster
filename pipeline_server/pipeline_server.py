@@ -142,14 +142,9 @@ def _stream_zoho_to_tmp(zoho_path: str) -> Iterator[Path]:
     if result is None:
         raise FileNotFoundError(f"{zoho_path!r} not found in Zoho WorkDrive")
     file_id = result[0]
-    resp = zwd.download_file_stream(file_id)
     with tempfile.NamedTemporaryFile(suffix=".csv", dir="/tmp", delete=True) as tmp:
-        try:
-            for chunk in resp.iter_content(chunk_size=4 << 20):
-                tmp.write(chunk)
-            tmp.flush()
-        finally:
-            resp.close()
+        zwd.download_file_to(file_id, tmp)
+        tmp.flush()
         print(f"[ZOHO] Streamed {zoho_path} → /tmp ({Path(tmp.name).stat().st_size >> 20} MB)")
         yield Path(tmp.name)
     # NamedTemporaryFile auto-deletes here

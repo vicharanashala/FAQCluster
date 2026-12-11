@@ -18,6 +18,7 @@ from pathlib import Path
 from tqdm import tqdm
 import pickle
 import requests
+from faq_llm_client import chat_completion
 from concurrent.futures import ThreadPoolExecutor
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -64,8 +65,6 @@ class LocalHFJudge:
         self.device      = f"cuda:{gpu_id}" if torch.cuda.is_available() else "cpu"
         self._session    = requests.Session()
         self._session.headers.update({"Content-Type": "application/json"})
-        if _API_KEY:
-            self._session.headers.update({"Authorization": f"Bearer {_API_KEY}"})
         print(f"Using remote LLM: {self.model_name} @ {_API_URL}")
 
         ans = self._generate_one(
@@ -90,18 +89,7 @@ class LocalHFJudge:
             "temperature": 0,
             **( {} if _THINKING_ENABLED else {"thinking": {"type": "disabled"}} ),
         }
-        for attempt in range(3):
-            try:
-                resp = self._session.post(_API_URL, json=payload, timeout=120)
-                resp.raise_for_status()
-                msg = resp.json()["choices"][0]["message"]
-                text = msg.get("content") or msg.get("reasoning") or msg.get("reasoning_content") or ""
-                return text.strip()
-            except Exception as e:
-                if attempt == 2:
-                    raise
-                import time
-                time.sleep(5 * (attempt + 1))
+        return chat_completion(self._session, _API_URL, payload, _API_KEY).strip()
 
     def _generate_one(self, user_text: str) -> str:
         return self._call_api(user_text, max_tokens=300)
@@ -208,7 +196,10 @@ class LocalHFJudge:
                 f"{opts_desc}\n\n"
                 f"Answer ({'/'.join([str(i+1) for i in range(n)])}/N):"
             )
-            raw = self._generate_one(prompt)
+            raw = self._call_api(
+                prompt,
+                system_prompt="Identify the outlier question. Reply only with a listed number or N for none.",
+            )
             for ch in raw.upper():
                 if ch == "N":
                     return -1
