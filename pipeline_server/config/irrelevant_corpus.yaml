@@ -32,14 +32,11 @@ categories:
   weather:
     description: "Weather and climate queries"
     keywords:
-      - weather
-      - rain
-      - rainfall
-      - temperature
-      - climate
+      - weather report
+      - weather forecast
+      - climate forecast
       - forecast
       - monsoon
-      - drought
       - flood
       - cyclone
       - storm
@@ -63,7 +60,6 @@ categories:
       - cultivator
       - plough
       - plow
-      - sprayer
       - pump
     typos:
       - tracter
@@ -143,6 +139,26 @@ categories:
       - compensaton
       - goverment
       - ministery
+  system_logs:
+    description: "Call-center system/admin logs that are not farmer queries"
+    keywords:
+      - sms activation
+      - remote disc
+      - call disconnected
+      - remote disconnected
+      - line disconnected
+      - network disconnected
+      - blank call
+      - silent call
+      - no query
+      - no question
+      - nothing asked
+    typos:
+      - sms activtion
+      - sms activ
+      - remote dis
+      - remot disc
+
   irrelevant:
     description: "General irrelevant or spam queries"
     keywords:

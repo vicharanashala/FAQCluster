@@ -32,22 +32,42 @@ Usage (local):
       --cluster-file outputs/repair/maize_makka/cluster_questions.csv \\
       --raw-file data/raw/punjab_maize_raw.csv \\
       --crop "Maize Makka" \\
-      --model /home/kshitij/models/qwen2.5-7b-instruct --gpu-id 0
+      --model /home/paulose/models/qwen2.5-7b-instruct --gpu-id 0
 
 Add --resume to skip clusters already in the checkpoint.
 """
 
-import re, sys, os, json, time, argparse
+import re, sys, os, json, time, argparse, threading
 import numpy as np
 import pandas as pd
 from pathlib import Path
 from tqdm import tqdm
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 SCRIPT_DIR   = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
+try:
+    from dotenv import load_dotenv as _load_dotenv
+    _load_dotenv(SCRIPT_DIR.parents[1] / ".env", override=True)
+except ImportError:
+    pass
+
 from cluster_repair import RepairJudge  # reuse for local mode + cross-cluster dedup
+
+# ── Model-profile env vars (set in .env; see profiles in README/.env) ────────
+_GROUPING_STRICTNESS      = os.environ.get("LLM_GROUPING_STRICTNESS", "strict")
+_CLUSTER_DEDUP_THRESH     = float(os.environ.get("LLM_CLUSTER_DEDUP_THRESH", "0.85"))
+_CROSS_BATCH_MERGE_THRESH = float(os.environ.get("LLM_CROSS_BATCH_MERGE_THRESH", "0.88"))
+
+_GROUPING_CRITERIA = (
+    "every question in a group would receive the EXACT SAME specific agricultural advice "
+    "— same chemical, same dose, same method, same timing"
+    if _GROUPING_STRICTNESS == "strict" else
+    "every question in a group would receive SUBSTANTIALLY THE SAME practical agricultural "
+    "advice — same general recommendation even if minor details like exact dose differ"
+)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -61,8 +81,7 @@ def build_grouping_prompt(questions: list, label: str, crop: str) -> str:
         f"You are an agricultural extension officer for {crop}.\n"
         f"Cluster topic: \"{label}\"\n\n"
         f"Below are {n} farmer questions, all about the same general topic.\n"
-        f"Group them so that every question in a group would receive the EXACT SAME "
-        f"specific agricultural advice — same chemical, same dose, same method, same timing.\n\n"
+        f"Group them so that {_GROUPING_CRITERIA}.\n\n"
         f"Rules:\n"
         f"- Same practical recommendation → same group (even if worded differently)\n"
         f"- Different chemical / dose / timing / method / plant part → different group\n"
@@ -88,6 +107,8 @@ def parse_groups(raw: str, n: int, label: str) -> list:
 
     result, seen = [], set()
     for g in groups_raw:
+        if not isinstance(g, dict):
+            continue
         idxs = []
         for i in g.get("indices", []):
             try:
@@ -98,14 +119,15 @@ def parse_groups(raw: str, n: int, label: str) -> list:
             except (ValueError, TypeError):
                 continue
         if idxs:
-            result.append({
-                "answer_label": str(g.get("label", ""))[:200].strip(),
-                "indices":      idxs,
-            })
+            # Use cluster label as fallback when the model returns empty or "(unclassified)"
+            raw_lbl = str(g.get("label", ""))[:200].strip()
+            if not raw_lbl or raw_lbl == "(unclassified)":
+                raw_lbl = label
+            result.append({"answer_label": raw_lbl, "indices": idxs})
 
-    for i in range(n):   # fallback: missed indices → singleton
+    for i in range(n):   # fallback: missed indices → use cluster label, not "(unclassified)"
         if i not in seen:
-            result.append({"answer_label": "(unclassified)", "indices": [i]})
+            result.append({"answer_label": label, "indices": [i]})
 
     return result or [{"answer_label": label, "indices": list(range(n))}]
 
@@ -174,8 +196,7 @@ class ClaudeBatchJudge:
                 n_ok += 1
             else:
                 print(f"  ⚠ {result.custom_id}: {result.result.type}")
-                groups = [{"answer_label": "(unclassified)",
-                           "indices": [i]} for i in range(len(questions))]
+                groups = [{"answer_label": label, "indices": list(range(len(questions)))}]
                 n_err += 1
             checkpoint[cid_key] = groups
 
@@ -195,13 +216,18 @@ class ClaudeBatchJudge:
 # Local judge (Qwen 7B) with batching for large clusters
 # ══════════════════════════════════════════════════════════════════════════════
 
-LOCAL_BATCH = 12
+LOCAL_BATCH = 15       # gemma-4-26B-A4B-it: thinking is optional (not always-on); 15 gives good grouping
+CLUSTER_WORKERS   = int(os.environ.get("LLM_CLUSTER_WORKERS", "8"))
+BATCH_WORKERS     = int(os.environ.get("LLM_BATCH_WORKERS", "1"))
+CKPT_WRITE_EVERY  = 20  # flush checkpoint to disk every N cluster completions
+_ckpt_lock = threading.Lock()
+_embed_lock = threading.Lock()  # SentenceTransformer GPU model isn't thread-safe
 
 
 def _run_local_batch(judge, questions, label, crop):
     """Single LLM call for up to LOCAL_BATCH questions."""
     prompt  = build_grouping_prompt(questions, label, crop)
-    max_tok = min(150 + len(questions) * 16, 600)
+    max_tok = min(200 + len(questions) * 40, 1500)
     raw     = judge._gen_long(prompt, max_new_tokens=max_tok)
     return parse_groups(raw, len(questions), label)
 
@@ -209,32 +235,44 @@ def _run_local_batch(judge, questions, label, crop):
 def _embed(judge, texts):
     try:
         from sentence_transformers import SentenceTransformer
-        if not hasattr(judge, '_st'):
-            judge._st = SentenceTransformer(
-                'sentence-transformers/paraphrase-multilingual-mpnet-base-v2',
-                device=judge.device)
-        return judge._st.encode(texts, batch_size=32, show_progress_bar=False,
-                                convert_to_numpy=True, normalize_embeddings=True)
+        with _embed_lock:
+            if not hasattr(judge, '_st'):
+                judge._st = SentenceTransformer(
+                    'sentence-transformers/paraphrase-multilingual-mpnet-base-v2',
+                    device=judge.device)
+            return judge._st.encode(texts, batch_size=32, show_progress_bar=False,
+                                    convert_to_numpy=True, normalize_embeddings=True)
     except Exception:
         return np.eye(len(texts))
 
 
 def find_unique_questions_local(judge, questions, label, crop):
-    """Batching + cross-batch merge for large clusters with local Qwen 7B."""
+    """Batching + cross-batch merge for large clusters with local LLM."""
     n = len(questions)
     if n <= LOCAL_BATCH:
-        raw_groups = _run_local_batch(judge, questions, label, crop)
-        groups = raw_groups
+        groups = _run_local_batch(judge, questions, label, crop)
     else:
-        batches = [questions[i:i+LOCAL_BATCH] for i in range(0, n, LOCAL_BATCH)]
-        offset, global_groups = 0, []
-        for batch in batches:
-            for g in _run_local_batch(judge, batch, label, crop):
+        batches  = [questions[i:i+LOCAL_BATCH] for i in range(0, n, LOCAL_BATCH)]
+        offsets  = list(range(0, n, LOCAL_BATCH))
+
+        def _call(batch_offset):
+            batch, offset = batch_offset
+            return offset, _run_local_batch(judge, batch, label, crop)
+
+        n_workers = min(len(batches), BATCH_WORKERS)
+        with ThreadPoolExecutor(max_workers=n_workers) as ex:
+            batch_results = sorted(
+                ex.map(_call, zip(batches, offsets)),
+                key=lambda x: x[0],
+            )
+
+        global_groups = []
+        for offset, batch_groups in batch_results:
+            for g in batch_groups:
                 global_groups.append({
                     "answer_label": g["answer_label"],
                     "indices": [offset + i for i in g["indices"]],
                 })
-            offset += len(batch)
         groups = _merge_cross_batch(judge, global_groups, questions, crop)
 
     seen, result = set(), []
@@ -248,30 +286,30 @@ def find_unique_questions_local(judge, questions, label, crop):
     for i in range(n):
         if i not in seen:
             result.append({"group_id": len(result)+1,
-                           "answer_label": "(unclassified)", "indices": [i]})
+                           "answer_label": label, "indices": [i]})
     return result
 
 
-def _merge_cross_batch(judge, groups, questions, crop, sim_thresh=0.88):
+def _merge_cross_batch(judge, groups, questions, crop, sim_thresh=_CROSS_BATCH_MERGE_THRESH):
+    # Merge by embedding similarity only — no LLM pairwise check (Gemma thinking
+    # tokens blow the 10-token budget, making A/B/C answers unreliable).
     if len(groups) <= 1:
         return groups
-    reps  = [questions[g["indices"][0]] for g in groups]
-    embs  = _embed(judge, reps)
-    sim   = embs @ embs.T
+    reps = [questions[g["indices"][0]] for g in groups]
+    embs = _embed(judge, reps)
+    sim  = embs @ embs.T
+
     absorbed = set()
     for i in range(len(groups)):
         if i in absorbed:
             continue
-        for j in range(i+1, len(groups)):
-            if j in absorbed or sim[i,j] < sim_thresh:
+        for j in range(i + 1, len(groups)):
+            if j in absorbed or sim[i, j] < sim_thresh:
                 continue
-            prompt = (f"Crop: {crop}.\nQ1: {reps[i]}\nQ2: {reps[j]}\n\n"
-                      f"Same core agricultural advice? A) YES  B) NO\nAnswer:")
-            if judge._parse_abc(judge._generate_one(prompt), default="B") == "A":
-                groups[i]["indices"].extend(groups[j]["indices"])
-                if groups[i]["answer_label"] in ("(unclassified)", ""):
-                    groups[i]["answer_label"] = groups[j]["answer_label"]
-                absorbed.add(j)
+            groups[i]["indices"].extend(groups[j]["indices"])
+            if groups[i]["answer_label"] in ("(unclassified)", ""):
+                groups[i]["answer_label"] = groups[j]["answer_label"]
+            absorbed.add(j)
     return [g for i, g in enumerate(groups) if i not in absorbed]
 
 
@@ -280,7 +318,7 @@ def _merge_cross_batch(judge, groups, questions, crop, sim_thresh=0.88):
 # ══════════════════════════════════════════════════════════════════════════════
 
 def cross_cluster_dedup(uq_rows: list, freq_map: dict,
-                        sim_thresh: float = 0.92) -> list:
+                        sim_thresh: float = _CLUSTER_DEDUP_THRESH, gpu_id: int = 0) -> list:
     """
     Merge rows from DIFFERENT clusters if their representative questions are
     near-identical in embedding space (cosine >= sim_thresh).
@@ -290,10 +328,13 @@ def cross_cluster_dedup(uq_rows: list, freq_map: dict,
     if len(uq_rows) <= 1:
         return uq_rows
 
+    import torch
     from sentence_transformers import SentenceTransformer
     print("\nCross-cluster dedup: encoding representative questions...")
+    device = f"cuda:{gpu_id}" if torch.cuda.is_available() else "cpu"
     st_model = SentenceTransformer(
-        'sentence-transformers/paraphrase-multilingual-mpnet-base-v2')
+        'sentence-transformers/paraphrase-multilingual-mpnet-base-v2',
+        device=device)
     reps = [r["representative_question"] for r in uq_rows]
     embs = st_model.encode(reps, batch_size=128, show_progress_bar=False,
                            convert_to_numpy=True, normalize_embeddings=True)
@@ -339,17 +380,17 @@ def main():
     ap.add_argument("--raw-file",     required=True)
     ap.add_argument("--crop",         default="Maize Makka")
     ap.add_argument("--api-provider", default="anthropic",
-                    choices=["anthropic", "local"])
+                    choices=["anthropic", "local", "remote"])
     ap.add_argument("--api-key",      default=None,
                     help="Anthropic API key (or set ANTHROPIC_API_KEY env var)")
     ap.add_argument("--claude-model", default="claude-haiku-4-5")
     # Local model args (only used when --api-provider local)
-    ap.add_argument("--model",      default="/home/kshitij/models/qwen2.5-7b-instruct")
+    ap.add_argument("--model",      default="google/gemma-4-26B-A4B-it")
     ap.add_argument("--gpu-id",     type=int, default=0)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--resume",     action="store_true",
                     help="Skip clusters already in checkpoint")
-    ap.add_argument("--dedup-thresh", type=float, default=0.92,
+    ap.add_argument("--dedup-thresh", type=float, default=_CLUSTER_DEDUP_THRESH,
                     help="Cosine similarity threshold for cross-cluster dedup")
     ap.add_argument("--output-dir", default=None,
                     help="Directory to write outputs (default: same dir as --cluster-file)")
@@ -422,26 +463,56 @@ def main():
             print("  All clusters already in checkpoint — nothing to submit")
         judge_local = None
 
-    else:  # local Qwen 7B
+    else:  # remote API (gemma / local model via OpenAI-compatible endpoint)
         print(f"\nLoading RepairJudge on GPU {args.gpu_id}...")
         judge_local = RepairJudge(args.model,
                                   batch_size=args.batch_size,
                                   gpu_id=args.gpu_id)
-        print(f"\nProcessing {len(cluster_list)} clusters...\n{'='*60}")
-        for cid, grp in tqdm(cluster_list, desc="Clusters"):
-            cid_key   = str(int(cid))
-            questions = grp['question'].tolist()
-            label     = str(grp['label'].iloc[0]).strip()
-            if cid_key in checkpoint:
-                continue
-            if len(questions) == 1:
-                groups = [{"group_id": 1, "answer_label": label, "indices": [0]}]
-            else:
-                groups = find_unique_questions_local(
-                    judge_local, questions, label, args.crop)
-            checkpoint[cid_key] = groups
-            with open(ckpt_file, 'w') as f:
-                json.dump(checkpoint, f)
+
+        # Pre-resolve single-question clusters (no LLM needed — mirrors anthropic path)
+        n_trivial = 0
+        for cid, grp in cluster_list:
+            cid_key = str(int(cid))
+            if cid_key not in checkpoint and len(grp) == 1:
+                label = str(grp['label'].iloc[0]).strip()
+                checkpoint[cid_key] = [{"group_id": 1, "answer_label": label, "indices": [0]}]
+                n_trivial += 1
+
+        todo = [(cid, grp) for cid, grp in cluster_list
+                if str(int(cid)) not in checkpoint]
+        print(f"\nProcessing {len(todo)} clusters "
+              f"({len(cluster_list)-len(todo)-n_trivial} already checkpointed, "
+              f"{n_trivial} single-question pre-resolved)...\n{'='*60}")
+
+        # Pre-warm the SentenceTransformer model before threads start so all
+        # threads share the already-loaded model and don't race on lazy-init.
+        print("  Pre-loading sentence transformer for cross-batch merge...")
+        _embed(judge_local, ["warmup"])
+
+        def _process_cluster(cid_grp):
+            cid, grp   = cid_grp
+            cid_key    = str(int(cid))
+            questions  = grp['question'].tolist()
+            label      = str(grp['label'].iloc[0]).strip()
+            groups = find_unique_questions_local(
+                judge_local, questions, label, args.crop)
+            with _ckpt_lock:
+                checkpoint[cid_key] = groups
+
+        completed_count = 0
+        with ThreadPoolExecutor(max_workers=CLUSTER_WORKERS) as executor:
+            futs = {executor.submit(_process_cluster, item): item for item in todo}
+            for fut in tqdm(as_completed(futs), total=len(futs), desc="Clusters"):
+                fut.result()  # re-raise any exception
+                completed_count += 1
+                if completed_count % CKPT_WRITE_EVERY == 0:
+                    with _ckpt_lock:
+                        with open(ckpt_file, 'w') as f:
+                            json.dump(checkpoint, f)
+
+        # Final flush — ensures all completions are persisted regardless of CKPT_WRITE_EVERY
+        with open(ckpt_file, 'w') as f:
+            json.dump(checkpoint, f)
 
     # ── Build uq_rows from checkpoint ─────────────────────────────────────────
     print("\nBuilding output rows from checkpoint...")
@@ -470,6 +541,10 @@ def main():
             gid      = g.get('group_id', len(uq_rows) + 1)
             uq_id    = f"{int(cid)}_{gid}"
 
+            # Top 5 distinct questions by frequency — used by Stage 7 to ground answers
+            top_qs = sorted(set(group_qs), key=lambda q: freq_map.get(q, 0), reverse=True)[:5]
+            sample_questions = " | ".join(top_qs)
+
             uq_rows.append(dict(
                 unique_q_id              = uq_id,
                 cluster_id               = int(cid),
@@ -478,6 +553,7 @@ def main():
                 group_id_in_cluster      = gid,
                 answer_label             = g['answer_label'],
                 representative_question  = rep_q,
+                sample_questions         = sample_questions,
                 n_questions_in_group     = len(group_qs),
                 raw_frequency            = raw_freq,
                 pct_of_cluster_volume    = round(raw_freq / c_vol * 100, 2) if c_vol > 0 else 0.0,
@@ -491,7 +567,8 @@ def main():
 
     # ── Cross-cluster dedup ───────────────────────────────────────────────────
     uq_rows = cross_cluster_dedup(uq_rows, freq_map,
-                                   sim_thresh=args.dedup_thresh)
+                                   sim_thresh=args.dedup_thresh,
+                                   gpu_id=args.gpu_id)
 
     # ── Rebuild q2uq_id after dedup (some unique_q_ids may have been absorbed) ─
     # The mapping is still valid since we kept the surviving unique_q_ids.
@@ -513,9 +590,9 @@ def main():
     print(f"  → {uq_out}  ({len(uq_df)} groups)")
 
     # unique_questions_freq.csv — key output: rank by frequency, clean columns
-    freq_cols = ['rank', 'unique_q_id', 'representative_question', 'raw_frequency',
-                 'cluster_id', 'cluster_rank', 'cluster_label', 'answer_label',
-                 'n_questions_in_group', 'pct_of_cluster_volume']
+    freq_cols = ['rank', 'unique_q_id', 'representative_question', 'sample_questions',
+                 'raw_frequency', 'cluster_id', 'cluster_rank', 'cluster_label',
+                 'answer_label', 'n_questions_in_group', 'pct_of_cluster_volume']
     freq_df = uq_df.copy()
     freq_df = freq_df.sort_values('raw_frequency', ascending=False).reset_index(drop=True)
     freq_df.insert(0, 'rank', range(1, len(freq_df)+1))

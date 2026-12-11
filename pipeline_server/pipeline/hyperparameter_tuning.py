@@ -33,7 +33,7 @@ from sklearn.neighbors import KNeighborsClassifier
 # Configuration
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
-OUTPUT_DIR = PROJECT_ROOT / 'outputs' / 'hyperparameter_tuning'
+OUTPUT_DIR = PROJECT_ROOT / 'app-data' / 'outputs' / 'hyperparameter_tuning'
 
 
 class ClusteringConfig:
@@ -326,7 +326,7 @@ def is_viable_config(result):
     # Criteria for viability
     if metrics['n_clusters'] < 50:  # Too coarse
         return False, "Too few clusters"
-    if metrics['n_clusters'] > 1000:  # Too granular
+    if metrics['n_clusters'] > 1500:  # Too granular
         return False, "Too many clusters"
     if metrics['noise_ratio'] > 0.3:  # Too much noise
         return False, "High noise ratio"
@@ -342,13 +342,16 @@ def phase1_fast_screening(df, configs, model, stop_words):
     print("PHASE 1: FAST SCREENING")
     print("="*70)
 
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
     # Shared caches: embeddings computed once; distances once per alpha;
     # UMAP once per (alpha, n_neighbors, n_components)
     embed_cache = {}
     dist_cache  = {}
     umap_cache  = {}
 
-    candidates = []
+    candidates  = []
+    all_results = []   # all non-None results kept for fallback re-screening
     results_log = []
 
     # Count unique UMAP runs for progress info
@@ -371,6 +374,7 @@ def phase1_fast_screening(df, configs, model, stop_words):
             })
             continue
 
+        all_results.append(result)
         viable, reason = is_viable_config(result)
 
         results_log.append({
@@ -382,6 +386,31 @@ def phase1_fast_screening(df, configs, model, stop_words):
 
         if viable:
             candidates.append(result)
+
+    # Fallback for small/rare crops: if standard thresholds (n_clusters >= 50) rejected
+    # every config, re-screen with relaxed thresholds scaled to the dataset size.
+    if not candidates and all_results:
+        fallback_min = max(5, len(df) // 20)
+        print(f"\n  WARNING: No viable configs under standard thresholds (n_clusters >= 50).")
+        print(f"  Re-screening {len(all_results)} results with relaxed thresholds "
+              f"(min_clusters={fallback_min}, noise_ratio<=0.5)...")
+        for r in all_results:
+            if (r.metrics['n_clusters'] >= fallback_min
+                    and r.metrics['noise_ratio'] <= 0.5):
+                candidates.append(r)
+        print(f"  Relaxed screening found {len(candidates)} candidates")
+
+    # Last resort: if still no candidates, just pick the best available config by
+    # most clusters then lowest noise — better than crashing on small crops.
+    if not candidates and all_results:
+        best = max(all_results, key=lambda r: (
+            r.metrics.get('n_clusters', 0),
+            -r.metrics.get('noise_ratio', 1),
+        ))
+        candidates.append(best)
+        print(f"  Last resort: using best available config {best.config} "
+              f"({best.metrics['n_clusters']} clusters, "
+              f"noise={best.metrics['noise_ratio']:.2f})")
 
     # Save screening results
     screening_df = pd.DataFrame(results_log)
@@ -423,7 +452,7 @@ def main():
     parser.add_argument('--n-jobs', type=int, default=-1, help='Parallel jobs (-1 = all CPUs)')
     parser.add_argument('--use-hf', action='store_true',
                        help='Phase 2: use HuggingFace transformers (no vLLM required)')
-    parser.add_argument('--model', type=str, default='/home/kshitij/models/qwen2.5-7b-instruct',
+    parser.add_argument('--model', type=str, default='google/gemma-4-26B-A4B-it',
                        help='Local model path for HF/vLLM Phase 2 evaluation')
     parser.add_argument('--top-k', type=int, default=10,
                        help='Phase 2: evaluate top K candidates from Phase 1 (0 = all unique configs)')
