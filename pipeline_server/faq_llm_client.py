@@ -18,7 +18,10 @@ _INVALID_RESPONSE_FILE = Path(tempfile.gettempdir()) / "faq-llm-invalid-response
 _RESPONSE_SAMPLE_BYTES = 8192
 _REQUEST_INTERVAL = 0.18  # Shared pacing below MiniMax's 350 requests/minute limit.
 _MAX_ATTEMPTS = 6
+_READ_TIMEOUT_SECONDS = 300
 _MIN_OUTPUT_TOKENS = 20_480
+_RATE_LIMIT_INITIAL_DELAY = 60
+_RATE_LIMIT_MAX_DELAY = 300
 _RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
 
 
@@ -104,18 +107,22 @@ def chat_completion(http, url, payload, api_key):
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
+    rate_limit_hits = 0
     for attempt in range(_MAX_ATTEMPTS):
         while wait := _update_request_slot():
             time.sleep(wait)
         backoff = 2 ** attempt + random.random()
         response = None
         try:
-            with http.post(url, headers=headers, json=payload, timeout=(10, 120)) as response:
+            with http.post(url, headers=headers, json=payload, timeout=(10, _READ_TIMEOUT_SECONDS)) as response:
                 status = response.status_code
                 if status not in _RETRYABLE_STATUS:
                     response.raise_for_status()
                     message = response.json()["choices"][0]["message"]
                     return message.get("content") or message.get("reasoning") or message.get("reasoning_content") or ""
+                if status == 429:
+                    backoff = min(_RATE_LIMIT_INITIAL_DELAY * 2 ** rate_limit_hits, _RATE_LIMIT_MAX_DELAY)
+                    rate_limit_hits += 1
                 delay = max(backoff, _retry_after(response))
                 if status == 429:
                     _update_request_slot(delay)
